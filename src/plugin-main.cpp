@@ -20,8 +20,17 @@ MODULE_EXPORT const char *obs_module_description(void)
 std::atomic<bool> g_check_running{false};
 std::atomic<int> g_restart_count{0};
 
+// Helper: replace {n} and {max} placeholders in a message template
+static std::string format_retry_msg(const std::string& tmpl, int n, int max) {
+    std::string out = tmpl;
+    size_t pos;
+    while ((pos = out.find("{n}")) != std::string::npos) out.replace(pos, 3, std::to_string(n));
+    while ((pos = out.find("{max}")) != std::string::npos) out.replace(pos, 5, std::to_string(max));
+    return out;
+}
+
 // Background transcode workflow
-static void run_background_transcode_check(std::string channel_login) {
+static void run_background_transcode_check(std::string channel_login, std::string broadcaster_id) {
     // Wait 10 seconds to allow Twitch ingest to settle
     std::this_thread::sleep_for(std::chrono::seconds(10));
 
@@ -39,8 +48,20 @@ static void run_background_transcode_check(std::string channel_login) {
         std::this_thread::sleep_for(std::chrono::seconds(5));
     }
 
+    // Read chat config once
+    std::string oauth_token = transcode_get_oauth_token();
+    bool has_chat = !oauth_token.empty() && !broadcaster_id.empty();
+
     if (res == TranscodeResult::OK) {
         blog(LOG_INFO, "[Transcode-POC] Result: OK (Transcode available).");
+
+        // Send success chat message
+        if (has_chat && transcode_get_success_msg_enabled()) {
+            std::string msg = transcode_get_success_msg_text();
+            blog(LOG_INFO, "[Transcode-POC] Sending success chat message...");
+            checker.SendChatMessage(broadcaster_id, oauth_token, msg);
+        }
+
         g_restart_count = 0; // Reset
     } else if (res == TranscodeResult::NO_TRANSCODE) {
         blog(LOG_INFO, "[Transcode-POC] Result: NO_TRANSCODE (Only source quality found).");
@@ -49,7 +70,23 @@ static void run_background_transcode_check(std::string channel_login) {
         int max_retry = transcode_get_max_retry();
         int current_count = g_restart_count.load();
         if (current_count < max_retry) {
-            blog(LOG_WARNING, "[Transcode-POC] Attempting auto-restart %d/%d...", current_count + 1, max_retry);
+            int attempt_num = current_count + 1;
+
+            // Send first-retry message (only on first attempt)
+            if (has_chat && current_count == 0 && transcode_get_first_msg_enabled()) {
+                std::string msg = transcode_get_first_msg_text();
+                blog(LOG_INFO, "[Transcode-POC] Sending first-retry chat message...");
+                checker.SendChatMessage(broadcaster_id, oauth_token, msg);
+            }
+
+            // Send each-retry message
+            if (has_chat && transcode_get_retry_msg_enabled()) {
+                std::string msg = format_retry_msg(transcode_get_retry_msg_text(), attempt_num, max_retry);
+                blog(LOG_INFO, "[Transcode-POC] Sending retry chat message...");
+                checker.SendChatMessage(broadcaster_id, oauth_token, msg);
+            }
+
+            blog(LOG_WARNING, "[Transcode-POC] Attempting auto-restart %d/%d...", attempt_num, max_retry);
             g_restart_count++;
             
             // Stop stream
@@ -93,19 +130,18 @@ static void on_frontend_event(enum obs_frontend_event event, void* private_data)
         const char *service_id = obs_service_get_id(service);
         blog(LOG_INFO, "[Transcode-POC] Service type: %s", service_id ? service_id : "unknown");
 
-        // Dump full service settings JSON for diagnostics
+        // Read service settings
         obs_data_t *settings = obs_service_get_settings(service);
         std::string stream_key = "";
         if (settings) {
-            const char *json = obs_data_get_json(settings);
-            blog(LOG_INFO, "[Transcode-POC] Service settings: %s", json ? json : "null");
             stream_key = obs_data_get_string(settings, "key");
             obs_data_release(settings);
         }
 
         std::string channel_name = "";
+        std::string broadcaster_id = "";
 
-        // Also check what basic.ini says (for diagnostics)
+        // Also check what basic.ini says
         std::string profile_name = "";
         config_t* profile = obs_frontend_get_profile_config();
         if (profile) {
@@ -124,12 +160,12 @@ static void on_frontend_event(enum obs_frontend_event event, void* private_data)
             if (live_pos == 0) {
                 size_t underscore_pos = stream_key.find('_', 5);
                 if (underscore_pos != std::string::npos) {
-                    std::string numeric_id = stream_key.substr(5, underscore_pos - 5);
-                    blog(LOG_INFO, "[Transcode-POC] Extracted Twitch User ID from key: %s. Fetching login...", numeric_id.c_str());
+                    broadcaster_id = stream_key.substr(5, underscore_pos - 5);
+                    blog(LOG_INFO, "[Transcode-POC] Extracted Twitch User ID from key: %s. Fetching login...", broadcaster_id.c_str());
                     
                     TwitchChecker checker;
-                    if (checker.GetChannelLoginFromId(numeric_id, channel_name)) {
-                        blog(LOG_INFO, "[Transcode-POC] Resolved ID %s to Twitch login: %s", numeric_id.c_str(), channel_name.c_str());
+                    if (checker.GetChannelLoginFromId(broadcaster_id, channel_name)) {
+                        blog(LOG_INFO, "[Transcode-POC] Resolved ID %s to Twitch login: %s", broadcaster_id.c_str(), channel_name.c_str());
                     }
                 }
             }
@@ -142,13 +178,13 @@ static void on_frontend_event(enum obs_frontend_event event, void* private_data)
         }
 
         if (channel_name.empty()) {
-            blog(LOG_ERROR, "[Transcode-POC] Could not determine Twitch channel name (not linked and generic key). Cannot check transcode!");
+            blog(LOG_ERROR, "[Transcode-POC] Could not determine Twitch channel name. Cannot check transcode!");
             g_check_running = false;
             return;
         }
 
-        // Launch background thread
-        std::thread worker(run_background_transcode_check, channel_name);
+        // Launch background thread with broadcaster_id for chat messaging
+        std::thread worker(run_background_transcode_check, channel_name, broadcaster_id);
         worker.detach();
     }
 }

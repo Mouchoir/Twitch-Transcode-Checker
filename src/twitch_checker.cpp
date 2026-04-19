@@ -234,3 +234,55 @@ TranscodeResult TwitchChecker::CheckChannelLive(const std::string& channelLogin)
 
     return TranscodeResult::FAILED;
 }
+
+bool TwitchChecker::SendChatMessage(const std::string& broadcasterId, const std::string& oauthToken, const std::string& message)
+{
+    if (oauthToken.empty() || broadcasterId.empty() || message.empty()) {
+        blog(LOG_WARNING, "[Transcode-POC] SendChatMessage: missing token, broadcaster ID, or message.");
+        return false;
+    }
+
+    // Strip "oauth:" prefix if present
+    std::string token = oauthToken;
+    if (token.rfind("oauth:", 0) == 0) {
+        token = token.substr(6);
+    }
+
+    // Build JSON body
+    json body;
+    body["broadcaster_id"] = broadcasterId;
+    body["sender_id"] = broadcasterId;
+    body["message"] = message;
+    std::string postData = body.dump();
+
+    // Build auth headers
+    std::wstring headers = L"Authorization: Bearer ";
+    // Convert token to wide string
+    std::wstring wtoken(token.begin(), token.end());
+    headers += wtoken;
+    headers += L"\r\nClient-Id: kimne78kx3ncx6brgo4mv6wki5h1ko\r\nContent-Type: application/json\r\n";
+
+    std::string resp = PerformHttpRequest(L"api.twitch.tv", L"/helix/chat/messages", true, postData, headers);
+
+    if (resp.empty()) {
+        blog(LOG_ERROR, "[Transcode-POC] SendChatMessage: Empty response from Helix API.");
+        return false;
+    }
+
+    blog(LOG_INFO, "[Transcode-POC] SendChatMessage response: %s", resp.c_str());
+
+    try {
+        auto parsed = json::parse(resp);
+        if (parsed.contains("data")) {
+            blog(LOG_INFO, "[Transcode-POC] Chat message sent successfully.");
+            return true;
+        }
+        if (parsed.contains("error")) {
+            blog(LOG_ERROR, "[Transcode-POC] Helix error: %s", parsed["message"].get<std::string>().c_str());
+        }
+    } catch (...) {
+        blog(LOG_ERROR, "[Transcode-POC] Failed to parse Helix chat response.");
+    }
+
+    return false;
+}

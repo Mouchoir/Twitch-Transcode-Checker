@@ -22,6 +22,9 @@ public:
     // Checks if the given channel has transcoding active
     TranscodeResult CheckChannelLive(const std::string& channelLogin);
 
+    // Sends a message to a Twitch channel's chat via Helix API
+    bool SendChatMessage(const std::string& broadcasterId, const std::string& oauthToken, const std::string& message);
+
 private:
     // Structures to hold the access token
     struct PlaybackAccessToken {
