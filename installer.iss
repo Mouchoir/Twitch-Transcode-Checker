@@ -26,6 +26,12 @@ DisableDirPage=no
 DirExistsWarning=no
 DisableProgramGroupPage=yes
 
+[Messages]
+english.SelectDirLabel3=Please specify your OBS Studio installation folder:
+english.SelectDirBrowseLabel=To continue, click Next. If you would like to select a different folder (e.g. for a portable install), click Browse.
+french.SelectDirLabel3=Veuillez indiquer votre dossier d'installation OBS Studio :
+french.SelectDirBrowseLabel=Pour continuer, cliquez sur Suivant. Si vous souhaitez choisir un dossier différent (ex: installation portable), cliquez sur Parcourir.
+
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
