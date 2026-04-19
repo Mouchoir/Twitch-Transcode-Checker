@@ -235,10 +235,10 @@ TranscodeResult TwitchChecker::CheckChannelLive(const std::string& channelLogin)
     return TranscodeResult::FAILED;
 }
 
-bool TwitchChecker::SendChatMessage(const std::string& broadcasterId, const std::string& oauthToken, const std::string& message)
+bool TwitchChecker::SendChatMessage(const std::string& broadcasterId, const std::string& senderId, const std::string& oauthToken, const std::string& message)
 {
-    if (oauthToken.empty() || broadcasterId.empty() || message.empty()) {
-        blog(LOG_WARNING, "[Transcode-POC] SendChatMessage: missing token, broadcaster ID, or message.");
+    if (oauthToken.empty() || broadcasterId.empty() || message.empty() || senderId.empty()) {
+        blog(LOG_WARNING, "[Transcode-POC] SendChatMessage: missing token, broadcaster ID, sender ID, or message.");
         return false;
     }
 
@@ -251,7 +251,7 @@ bool TwitchChecker::SendChatMessage(const std::string& broadcasterId, const std:
     // Build JSON body
     json body;
     body["broadcaster_id"] = broadcasterId;
-    body["sender_id"] = broadcasterId;
+    body["sender_id"] = senderId; // Use the actual token holder's ID
     body["message"] = message;
     std::string postData = body.dump();
 
@@ -260,7 +260,7 @@ bool TwitchChecker::SendChatMessage(const std::string& broadcasterId, const std:
     // Convert token to wide string
     std::wstring wtoken(token.begin(), token.end());
     headers += wtoken;
-    headers += L"\r\nClient-Id: kimne78kx3ncx6brgo4mv6wki5h1ko\r\nContent-Type: application/json\r\n";
+    headers += L"\r\nClient-Id: gp762nuuoqcoxypju8c569th9wz7q5\r\nContent-Type: application/json\r\n";
 
     std::string resp = PerformHttpRequest(L"api.twitch.tv", L"/helix/chat/messages", true, postData, headers);
 
@@ -282,6 +282,62 @@ bool TwitchChecker::SendChatMessage(const std::string& broadcasterId, const std:
         }
     } catch (...) {
         blog(LOG_ERROR, "[Transcode-POC] Failed to parse Helix chat response.");
+    }
+
+    return false;
+}
+
+bool TwitchChecker::ValidateToken(const std::string& oauthToken, std::vector<std::string>& outScopes, long& outExpiresIn, std::string& outUserId, std::string& outLogin, std::string& outError)
+{
+    if (oauthToken.empty()) {
+        outError = "Empty token";
+        return false;
+    }
+
+    std::string token = oauthToken;
+    if (token.rfind("oauth:", 0) == 0) {
+        token = token.substr(6);
+    }
+
+    std::wstring headers = L"Authorization: Bearer ";
+    std::wstring wtoken(token.begin(), token.end());
+    headers += wtoken;
+    headers += L"\r\n";
+
+    std::string resp = PerformHttpRequest(L"id.twitch.tv", L"/oauth2/validate", false, "", headers);
+
+    if (resp.empty()) {
+        outError = "No response from Twitch";
+        return false;
+    }
+
+    try {
+        auto parsed = json::parse(resp);
+        if (parsed.contains("status")) {
+            // Error response (e.g. 401)
+            if (parsed.contains("message")) outError = parsed["message"].get<std::string>();
+            else outError = "Invalid token";
+            return false;
+        }
+
+        if (parsed.contains("scopes")) {
+            for (auto& s : parsed["scopes"]) {
+                outScopes.push_back(s.get<std::string>());
+            }
+        }
+        if (parsed.contains("expires_in")) {
+            outExpiresIn = parsed["expires_in"].get<long>();
+        }
+        if (parsed.contains("user_id")) {
+            outUserId = parsed["user_id"].get<std::string>();
+        }
+        if (parsed.contains("login")) {
+            outLogin = parsed["login"].get<std::string>();
+        }
+
+        return true;
+    } catch (...) {
+        outError = "Failed to parse validation response";
     }
 
     return false;

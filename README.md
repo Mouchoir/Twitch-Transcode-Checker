@@ -1,49 +1,66 @@
-# Twitch Transcode Checker (OBS Plugin POC V2)
+# Twitch Transcode Checker (OBS Plugin)
 
-A lightweight, native C++ OBS plugin (built without the Qt framework). 
-Its mission: to silently verify if your live Twitch stream has acquired transcoding capabilities (multiple quality options) 10 seconds after going live. If Twitch transcoding (HLS) is not detected, the plugin automatically forces your stream to stop and restart ("Auto-Restart") until transcoding is achieved (limited to 3 attempts maximum).
+![Made with Heart](https://img.shields.io/badge/Made%20with-♥-9146ff.svg)
+![OBS Version](https://img.shields.io/badge/OBS-30.0%2B-blue.svg)
 
-## 🚀 "Dark Mode" Background Operation
-This plugin requires no user interface or panels. It acts as a silent background watchdog:
-1. You click "Start Streaming" in OBS.
-2. The plugin is activated via the `OBS_FRONTEND_EVENT_STREAMING_STARTED` event.
-3. It automatically intercepts your Stream Key or reads the linked Twitch profile (`basic.ini`).
-4. It extracts the numerical identifier from the key (`live_123456...`) and retrieves the account name ("Login") via a lightweight **GraphQL** query.
-5. After exactly 10 seconds, an asynchronous thread fetches and parses the channel's **Usher Playlist (HLS Manifest)**.
-6. Business logic: it ignores "Audio Only" streams. If there is more than 1 video variant, the result is "OK". If there is only one quality available (Source), the result is `NO_TRANSCODE`.
-7. In case of `NO_TRANSCODE`, an internal call to the OBS frontend API forcefully stops and restarts the stream.
+A powerful, native C++ OBS plugin designed to ensure your Twitch stream always has transcoding enabled (multiple quality options).
 
----
+## 🎯 The Problem
+Twitch doesn't always grant transcoding (quality options like 720p, 480p) to non-partnered streamers immediately. Streaming in "Source Only" at high bitrates can exclude viewers with poor internet connections.
 
-## 🛠️ Project Handover & Architecture
+## 🚀 The Solution
+This plugin acts as an automated watchdog. When you start streaming:
+1. It waits for the stream to propagate (approx. 10s).
+2. It analyzes the Twitch HLS manifest to see if quality variants are available.
+3. If transcoding is missing, it **automatically restarts** the stream until quality options are granted.
+4. It can notify your viewers via **Twitch Chat** during the process.
 
-For any developer looking to maintain or expand this project, here is the exact architecture and state of the repository:
+## ✨ Key Features
+- **Auto-Restart Engine**: Configurable maximum attempts to "fish" for transcoding.
+- **Twitch Chat Integration**: Built-in Helix API client to send custom messages on:
+    - First restart attempt (to warn viewers).
+    - Every restart attempt (with `{n}/{max}` placeholders).
+    - Success (when transcoding is finally acquired).
+- **OAuth Management**: 
+    - One-click token generation via a dedicated web link.
+    - **Live Validation**: Real-time check of token expiry and required scopes (`user:write:chat`).
+    - **Sender Detection**: Automatically detects the account name and ID linked to the token.
+- **Configurable Control**:
+    - Master "Enable/Disable" switch to quickly toggle the plugin.
+    - Full GUI integrated into OBS via `Tools > Twitch Transcode Checker`.
+- **Pure Native Build**: High-performance C++20 code with minimal overhead.
 
-### 1. Code Architecture
-- `src/plugin-main.cpp`: Entry point of the OBS plugin. Contains `obs_module_load`, the frontend listener registration, and the Auto-Restart system logic (the atomic variables `g_restart_count` reside here). No UI abstraction exists here.
-- `src/twitch_checker.hpp/cpp`: The business logic brain. Performs the GQL request, forges the GQL signature token, generates HTTP headers via the native Windows `WinHTTP` library, and parses the `.m3u8` manifest returned by Usher.
-- `third_party/nlohmann_json/`: Contains the single third-party dependency (`json.hpp`) used to deserialize API responses (header-only).
+## 🛠️ Installation
+1. Download the latest `obs-transcode-checker.dll`.
+2. Place it in your OBS plugin directory:
+   - Typically: `C:\Program Files\obs-studio\obs-plugins\64bit\`
+3. Restart OBS.
+4. Go to **Tools > Twitch Transcode Checker** to configure your settings.
 
-### 2. Build & CMake Specifics
-This project has been heavily cleaned up from the original `obs-plugintemplate` bloat.
-- **CMake**: It requires the command `cmake -B build -A x64 -DENABLE_FRONTEND_API=ON` to force the inclusion of the frontend library (mandatory for events and stream stop/starts). 
-- **Qt6**: The build is STRICTLY done without Qt (the `ENABLE_QT` option is left at OFF by default in CMake). This is why a formal OBS "Settings" page is not implemented, saving massive download sizes and compile times.
+## ⚙️ Configuration
+- **Max auto-restart attempts**: How many times the plugin should try to restart before giving up (default: 3).
+- **Twitch Chat Authentication**:
+    - Click **Generate** to get your Access Token.
+    - Paste the token in the field; the plugin will instantly validate it.
+- **Chat Messages**: Customize the messages sent to your chat for each state.
 
-### 3. How to Compile (Windows)
+## 🏗️ Technical Architecture & Build
+For developers looking to compile or extend the project:
+- **Language**: C++20.
+- **Frameworks**: Libobs, Qt6, WinHTTP (Native Windows).
+- **Dependencies**: `nlohmann/json` (included).
+
+### Compilation (Windows)
 ```bash
-# Generate the Visual Studio project (forcing the OBS Frontend API integration)
-cmake -B build -A x64 -DENABLE_FRONTEND_API=ON
+# Generate the Visual Studio project with Qt6 enabled
+cmake -B build -A x64 -DENABLE_FRONTEND_API=ON -DENABLE_QT=ON
 
-# Compile the final binary
+# Build the Release binary
 cmake --build build --config Release
 ```
-The resulting DLL will be located in `build/Release/obs-transcode-checker.dll`.
-
-### 4. Future Improvements (V3)
-If a Settings page needs to be added (to customize the `max_retry` from `3` to X), the best integrated solution **without requiring the heavy Qt dependencies** is:
-- Expose an `obs_properties_t` with an adjustable integer field.
-- Allow the user to add this as a Dummy Source in any Scene to access this menu.
-- Persist the parameter in the static global configuration using `obs_frontend_get_global_config()`.
 
 ## 📜 Credits & Acknowledgments
-The logic sequence used to retrieve the Twitch HLS Playback Tokens and Usher Manifest URLs was heavily inspired by the incredible work of the [Streamlink](https://github.com/streamlink/streamlink) project. While no Python code was directly used or copied, their reverse-engineering of the Twitch GraphQL and HTTP ingest process served as the technical roadmap for this C++ rewrite. Streamlink is licensed under the BSD 2-Clause License.
+The HLS detection logic was inspired by the [Streamlink](https://github.com/streamlink/streamlink) project's reverse-engineering of the Twitch Usher API. This plugin is a specialized C++ implementation of those concepts for OBS Studio.
+
+---
+Made with ♥ by [EmptyProfile](https://www.twitch.tv/emptyprofile)

@@ -50,7 +50,8 @@ static void run_background_transcode_check(std::string channel_login, std::strin
 
     // Read chat config once
     std::string oauth_token = transcode_get_oauth_token();
-    bool has_chat = !oauth_token.empty() && !broadcaster_id.empty();
+    std::string sender_id = transcode_get_sender_id();
+    bool has_chat = !oauth_token.empty() && !broadcaster_id.empty() && !sender_id.empty();
 
     if (res == TranscodeResult::OK) {
         blog(LOG_INFO, "[Transcode-POC] Result: OK (Transcode available).");
@@ -59,7 +60,7 @@ static void run_background_transcode_check(std::string channel_login, std::strin
         if (has_chat && transcode_get_success_msg_enabled()) {
             std::string msg = transcode_get_success_msg_text();
             blog(LOG_INFO, "[Transcode-POC] Sending success chat message...");
-            checker.SendChatMessage(broadcaster_id, oauth_token, msg);
+            checker.SendChatMessage(broadcaster_id, sender_id, oauth_token, msg);
         }
 
         g_restart_count = 0; // Reset
@@ -76,14 +77,14 @@ static void run_background_transcode_check(std::string channel_login, std::strin
             if (has_chat && current_count == 0 && transcode_get_first_msg_enabled()) {
                 std::string msg = transcode_get_first_msg_text();
                 blog(LOG_INFO, "[Transcode-POC] Sending first-retry chat message...");
-                checker.SendChatMessage(broadcaster_id, oauth_token, msg);
+                checker.SendChatMessage(broadcaster_id, sender_id, oauth_token, msg);
             }
 
             // Send each-retry message
             if (has_chat && transcode_get_retry_msg_enabled()) {
                 std::string msg = format_retry_msg(transcode_get_retry_msg_text(), attempt_num, max_retry);
                 blog(LOG_INFO, "[Transcode-POC] Sending retry chat message...");
-                checker.SendChatMessage(broadcaster_id, oauth_token, msg);
+                checker.SendChatMessage(broadcaster_id, sender_id, oauth_token, msg);
             }
 
             blog(LOG_WARNING, "[Transcode-POC] Attempting auto-restart %d/%d...", attempt_num, max_retry);
@@ -112,6 +113,11 @@ static void run_background_transcode_check(std::string channel_login, std::strin
 
 static void on_frontend_event(enum obs_frontend_event event, void* private_data) {
     if (event == OBS_FRONTEND_EVENT_STREAMING_STARTED) {
+        if (!transcode_is_enabled()) {
+            blog(LOG_INFO, "[Transcode-POC] Plugin is disabled in settings, skipping check.");
+            return;
+        }
+
         blog(LOG_INFO, "[Transcode-POC] Streaming started event caught!");
 
         if (g_check_running.exchange(true)) {

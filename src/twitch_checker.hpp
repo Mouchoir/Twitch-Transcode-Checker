@@ -23,7 +23,10 @@ public:
     TranscodeResult CheckChannelLive(const std::string& channelLogin);
 
     // Sends a message to a Twitch channel's chat via Helix API
-    bool SendChatMessage(const std::string& broadcasterId, const std::string& oauthToken, const std::string& message);
+    bool SendChatMessage(const std::string& broadcasterId, const std::string& senderId, const std::string& oauthToken, const std::string& message);
+
+    // Validates an OAuth token and checks for required scopes
+    bool ValidateToken(const std::string& oauthToken, std::vector<std::string>& outScopes, long& outExpiresIn, std::string& outUserId, std::string& outLogin, std::string& outError);
 
 private:
     // Structures to hold the access token
