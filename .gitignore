@@ -1,0 +1,31 @@
+# CMake
+build/
+CMakeCache.txt
+CMakeFiles/
+CMakeScripts/
+CMakeLists.txt.user
+
+# OBS Template specific
+.deps/
+.release/
+
+# Windows/Visual Studio
+.vs/
+*.user
+*.suo
+*.log
+*.obj
+*.pdb
+*.ilk
+*.lib
+*.exp
+*.dll
+*.exe
+Out/
+out/
+bin/
+
+# Temporary files
+*.tmp
+*.bak
+*.swp
