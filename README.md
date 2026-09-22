@@ -1,45 +1,100 @@
 # Twitch Transcode Checker (OBS Plugin)
 
-Twitch Transcode Checker is a native C++ OBS plugin designed to ensure your Twitch stream always has transcoding enabled (quality options like 720p, 480p, etc.). It acts as an automated watchdog that monitors your stream upon starting and performs automatic restarts if the transcoding options are missing, ensuring the best possible viewing experience for your audience regardless of their internet connection.
+Twitch Transcode Checker is a native C++ OBS plugin that makes sure your Twitch stream actually gets transcoding (the 720p / 480p / 360p quality options). It watches for you going live, inspects the HLS manifest Twitch publishes for your channel, and if only the source quality is available it restarts the stream and tries again - so your viewers are not stuck on a bitrate their connection cannot handle.
 
 ## Features
-- Automatic stream monitoring 10 seconds after going live.
-- HLS manifest analysis to detect available quality variants.
-- Automatic stream restart if only the source stream is available.
-- Chat message delivery via Helix API during restart attempts or upon success.
-- Integrated configuration interface in OBS (Tools > Twitch Transcode Checker).
-- Master switch to enable or disable the plugin globally.
+
+- Automatic check after you go live, with a configurable delay and polling window.
+- HLS manifest analysis that counts real video renditions and ignores the `audio_only` track.
+- Automatic stream restart when only the source quality is served, up to a configurable number of attempts.
+- Optional chat messages through the Twitch Helix API on the first retry, on every retry, and on success.
+- A **Check now** button so you can test the whole pipeline without going live, and a **Send a test message** button for the chat setup.
+- A live status line showing what the plugin is currently doing.
+- Master switch to disable the plugin without uninstalling it.
 
 ## Settings
-The plugin settings are accessible via the **Tools > Twitch Transcode Checker** menu in OBS Studio. You can configure the maximum number of restart attempts, customize the chat messages for different states, and toggle the plugin logic.
+
+Everything lives under **Tools > Twitch Transcode Checker** in OBS Studio.
+
+| Setting | Default | What it does |
+| --- | --- | --- |
+| Max auto-restart attempts | 3 | How many restarts are allowed while chasing a transcoder. `0` means detect and report only, never restart. |
+| Wait before the first check | 15 s | How long to wait after going live before looking at the manifest. |
+| Give up checking after | 45 s | How long to keep polling for a usable answer on a normal check. |
+| Check window after a restart | 120 s | Same, but after the plugin restarted the stream. Twitch needs noticeably longer to republish the manifest, which is why this is much larger. |
+
+Settings are stored per OBS profile.
 
 ### Token
-The plugin uses the Twitch Helix API to send messages to your chat. To function, it requires an Access Token (OAuth Token) with the `user:write:chat` scope. 
 
-The token recovery principle relies on using the `twitchtokengenerator.com` site via a pre-configured "Quick Token" link (available via the "Generate" button in the settings). This third-party service allows you to obtain a token with the minimum necessary permissions without having to manually create a developer application on the Twitch portal. The plugin then validates this token in real-time via the official Twitch validation endpoint to extract the account ID and verify permissions.
+Chat messages use the Twitch Helix API and need an access token carrying the `user:write:chat` scope. Chat is entirely optional - leave the token empty and the plugin still does its job.
+
+The **Generate** button opens a pre-configured `twitchtokengenerator.com` link that requests only that one scope. Be aware that this is a third-party service: it mints the token, so it sees it. The plugin then validates the token against Twitch's official `id.twitch.tv/oauth2/validate` endpoint to read back the account id and confirm the scope.
+
+The token is stored in plain text in the OBS profile's `basic.ini`. Keep that in mind before zipping and sharing a profile folder for support - revoke the token at <https://www.twitch.tv/settings/connections> if you ever do.
 
 ## Installation
 
-### Automatic Method (Recommended)
-1. Download the `TwitchTranscodeChecker_Setup.exe` installer from the [Latest Releases](https://github.com/Mouchoir/Twitch-Transcode-Checker/releases/latest) page.
-2. Run the executable and follow the instructions. The installer automatically detects your OBS Studio folder.
+### Automatic (recommended)
 
-### Manual Method
-1. Download the `obs-transcode-checker.dll` from the [Latest Releases](https://github.com/Mouchoir/Twitch-Transcode-Checker/releases/latest) page.
-2. Copy the file into the OBS plugins folder, typically located here:
-   `C:\Program Files\obs-studio\obs-plugins\64bit\`
-3. Restart OBS.
+1. Download `TwitchTranscodeChecker_Setup.exe` from the [latest release](https://github.com/Mouchoir/Twitch-Transcode-Checker/releases/latest).
+2. Run it. The installer detects your OBS Studio folder and installs both the plugin and its locale files.
+
+### Manual
+
+1. Download `obs-transcode-checker.dll` and the `locale` folder from the [latest release](https://github.com/Mouchoir/Twitch-Transcode-Checker/releases/latest).
+2. Copy the DLL to `C:\Program Files\obs-studio\obs-plugins\64bit\`.
+3. Copy the locale files to `C:\Program Files\obs-studio\data\obs-plugins\obs-transcode-checker\locale\`.
+4. Restart OBS.
+
+Without the locale folder the plugin still works, but the settings dialog shows raw lookup keys instead of labels.
 
 ## Uninstallation
-- **Via Windows**: Go to Settings > Apps > Installed Apps, search for "Twitch Transcode Checker" and select Uninstall.
-- **Manual**: Delete the `obs-transcode-checker.dll` file from the OBS Studio `obs-plugins\64bit` folder.
 
-## Compilation
-The plugin requires C++20, Libobs, and Qt6.
+- **Installer**: Settings > Apps > Installed Apps, find "Twitch Transcode Checker", Uninstall.
+- **Manual**: delete `obs-plugins\64bit\obs-transcode-checker.dll` and `data\obs-plugins\obs-transcode-checker\`.
+
+## Building
+
+Requires Windows, Visual Studio 2022 with the C++ toolset, and CMake 3.28+. Qt6 and libobs are downloaded and built automatically by the configure step, verified against the hashes in `buildspec.json`.
+
 ```bash
-cmake -B build -A x64 -DENABLE_FRONTEND_API=ON -DENABLE_QT=ON
-cmake --build build --config Release
+cmake --preset windows-x64
+cmake --build build_x64 --config Release
 ```
 
-## Credits 
-The HLS detection logic was inspired by the [Streamlink](https://github.com/streamlink/streamlink) project's reverse-engineering of the Twitch Usher API. This plugin is a specialized C++ implementation of those concepts for OBS Studio.
+The plugin lands in `build_x64/Release/obs-transcode-checker.dll`.
+
+### Tests
+
+The HLS parser is pure logic and is covered by a standalone test target running against real captured Twitch playlists in `tests/fixtures/`.
+
+```bash
+cmake --preset windows-x64 -DENABLE_TESTS=ON
+cmake --build build_x64 --config Release
+ctest --test-dir build_x64 -C Release --output-on-failure
+```
+
+### Installer
+
+Requires [Inno Setup 6](https://jrsoftware.org/isdl.php). Build the plugin first, then:
+
+```bash
+ISCC installer.iss
+```
+
+The result is written to `installer_output/`.
+
+## Platform support
+
+Windows only. The HTTP layer is built on WinHTTP and the plugin drives the OBS frontend API; there is currently no Linux or macOS build.
+
+## Credits
+
+The HLS detection approach is based on the [Streamlink](https://github.com/streamlink/streamlink) project's reverse-engineering of the Twitch Usher API. This plugin is a specialised C++ implementation of those concepts for OBS Studio.
+
+Note that the transcode check relies on Twitch's private GraphQL endpoint, which is undocumented and can change without notice - the same caveat that applies to Streamlink.
+
+## License
+
+GPL-2.0-or-later. See [LICENSE](LICENSE).
