@@ -1,14 +1,26 @@
 ; -- Twitch Transcode Checker Installer --
 #define AppName "Twitch Transcode Checker"
-#define AppVersion "2.0"
+#define AppVersion "2.0.0"
 #define AppPublisher "EmptyProfile"
-#define AppURL "https://www.twitch.tv/emptyprofile"
+#define AppURL "https://github.com/Mouchoir/Twitch-Transcode-Checker"
 #define AppDllName "obs-transcode-checker.dll"
+#define PluginId "obs-transcode-checker"
+
+; The CMake preset builds into build_x64/, a plain `cmake -B build` into build/.
+; Accept either so the installer never depends on one particular invocation.
+#ifndef BuildDir
+  #if FileExists(AddBackslash(SourcePath) + "build_x64\Release\" + AppDllName)
+    #define BuildDir "build_x64"
+  #else
+    #define BuildDir "build"
+  #endif
+#endif
 
 [Setup]
 AppId={{C6E2A3D1-7B8C-4F9D-A2E3-B4C5D6E7F8A9}
 AppName={#AppName}
 AppVersion={#AppVersion}
+VersionInfoVersion={#AppVersion}
 AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 AppSupportURL={#AppURL}
@@ -21,23 +33,30 @@ OutputBaseFilename=TwitchTranscodeChecker_Setup
 Compression=lzma
 SolidCompression=yes
 WizardStyle=modern
-ArchitecturesInstallIn64BitMode=x64
+ArchitecturesInstallIn64BitMode=x64compatible
 DisableDirPage=no
 DirExistsWarning=no
 DisableProgramGroupPage=yes
+UninstallDisplayName={#AppName}
 
 [Messages]
 english.SelectDirLabel3=Please specify your OBS Studio installation folder:
 english.SelectDirBrowseLabel=To continue, click Next. If you would like to select a different folder (e.g. for a portable install), click Browse.
 french.SelectDirLabel3=Veuillez indiquer votre dossier d'installation OBS Studio :
-french.SelectDirBrowseLabel=Pour continuer, cliquez sur Suivant. Si vous souhaitez choisir un dossier différent (ex: installation portable), cliquez sur Parcourir.
+french.SelectDirBrowseLabel=Pour continuer, cliquez sur Suivant. Si vous souhaitez choisir un dossier different (ex: installation portable), cliquez sur Parcourir.
 
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
 
 [Files]
-Source: "build\Release\obs-transcode-checker.dll"; DestDir: "{app}\obs-plugins\64bit"; Flags: ignoreversion
+Source: "{#BuildDir}\Release\{#AppDllName}"; DestDir: "{app}\obs-plugins\64bit"; Flags: ignoreversion
+; The locale directory must ship too, otherwise every label in the settings
+; dialog falls back to its raw lookup key.
+Source: "data\locale\*"; DestDir: "{app}\data\obs-plugins\{#PluginId}\locale"; Flags: ignoreversion recursesubdirs createallsubdirs
+
+[UninstallDelete]
+Type: filesandordirs; Name: "{app}\data\obs-plugins\{#PluginId}"
 
 [Code]
 function GetOBSPath(Param: String): String;
@@ -66,6 +85,10 @@ end;
 function NextButtonClick(CurPageID: Integer): Boolean;
 begin
   Result := True;
+  // A silent install has nobody to answer a confirmation prompt: asking would
+  // hang an unattended or scripted deployment, so trust the given directory.
+  if WizardSilent then
+    Exit;
   if CurPageID = wpSelectDir then
   begin
     if not FileExists(ExpandConstant('{app}\bin\64bit\obs64.exe')) then

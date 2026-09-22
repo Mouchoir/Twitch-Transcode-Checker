@@ -27,11 +27,15 @@ extern "C" {
 #include <stdarg.h>
 #include <string.h>
 
+/* Pull blogva and the LOG_* levels from libobs instead of re-declaring them:
+ * a local declaration has different linkage from the EXPORT'd one and makes
+ * every translation unit that also includes an obs header fail to compile. */
+#include <util/base.h>
+
 extern const char *PLUGIN_NAME;
 extern const char *PLUGIN_VERSION;
 
 void obs_log(int log_level, const char *format, ...);
-extern void blogva(int log_level, const char *format, va_list args);
 
 #ifdef __cplusplus
 }

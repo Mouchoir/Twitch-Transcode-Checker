@@ -1,344 +1,396 @@
+/*
+Twitch Transcode Checker
+Copyright (C) 2026 EmptyProfile
+
+This program is free software; you can redistribute it and/or modify
+it under the terms of the GNU General Public License as published by
+the Free Software Foundation; either version 2 of the License, or
+(at your option) any later version.
+
+This program is distributed in the hope that it will be useful,
+but WITHOUT ANY WARRANTY; without even the implied warranty of
+MERCHANTABILITY or FITNESS FOR A PARTICULAR PURPOSE.  See the
+GNU General Public License for more details.
+
+You should have received a copy of the GNU General Public License along
+with this program. If not, see <https://www.gnu.org/licenses/>
+*/
+
 #include "twitch_checker.hpp"
-#include <windows.h>
-#include <winhttp.h>
+
+#include "hls_parser.hpp"
+#include "http.hpp"
+#include "plugin-support.h"
+
 #include <nlohmann_json/json.hpp>
 #include <obs-module.h>
-#include <iostream>
-
-#pragma comment(lib, "winhttp.lib")
 
 using json = nlohmann::json;
 
-// Forward declaration of parse function
-std::vector<std::string> ParseHlsVariants(const std::string& m3u8Content);
+namespace tc {
 
-static std::string PerformHttpRequest(
-    const std::wstring& host,
-    const std::wstring& path,
-    bool isPost,
-    const std::string& postData,
-    const std::wstring& extraHeaders)
+namespace {
+
+// Public web client id, the same one Streamlink uses to reach the private
+// GraphQL endpoint that exposes playback tokens.
+constexpr const char *kWebClientId = "kimne78kx3ncx6brgo4mv6wki5h1ko";
+// Client id used for the Helix chat endpoint.
+constexpr const char *kHelixClientId = "gp762nuuoqcoxypju8c569th9wz7q5";
+// Persisted query hash for the live PlaybackAccessToken operation.
+constexpr const char *kPlaybackTokenHash = "0828119ded1c13477966434e15800ff57ddacf13ba1911c129dc2200705b0712";
+
+std::string StripOAuthPrefix(const std::string &token)
 {
-    HINTERNET hSession = WinHttpOpen(L"OBS Transcode Checker POC/1.0",
-                                     WINHTTP_ACCESS_TYPE_DEFAULT_PROXY,
-                                     WINHTTP_NO_PROXY_NAME,
-                                     WINHTTP_NO_PROXY_BYPASS, 0);
-    if (!hSession) return "";
-
-    HINTERNET hConnect = WinHttpConnect(hSession, host.c_str(), INTERNET_DEFAULT_HTTPS_PORT, 0);
-    if (!hConnect) { WinHttpCloseHandle(hSession); return ""; }
-
-    LPCWSTR verb = isPost ? L"POST" : L"GET";
-    HINTERNET hRequest = WinHttpOpenRequest(hConnect, verb, path.c_str(),
-                                            NULL, WINHTTP_NO_REFERER,
-                                            WINHTTP_DEFAULT_ACCEPT_TYPES,
-                                            WINHTTP_FLAG_SECURE);
-    if (!hRequest) {
-        WinHttpCloseHandle(hConnect);
-        WinHttpCloseHandle(hSession);
-        return "";
-    }
-
-    bool bResults = false;
-    if (isPost && !postData.empty()) {
-        bResults = WinHttpSendRequest(hRequest,
-                                      extraHeaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : extraHeaders.c_str(),
-                                      (DWORD)-1,
-                                      (LPVOID)postData.c_str(),
-                                      (DWORD)postData.size(),
-                                      (DWORD)postData.size(), 0);
-    } else {
-        bResults = WinHttpSendRequest(hRequest,
-                                      extraHeaders.empty() ? WINHTTP_NO_ADDITIONAL_HEADERS : extraHeaders.c_str(),
-                                      (DWORD)-1, WINHTTP_NO_REQUEST_DATA, 0, 0, 0);
-    }
-
-    std::string responseString = "";
-    if (bResults) {
-        bResults = WinHttpReceiveResponse(hRequest, NULL);
-    }
-
-    if (bResults) {
-        DWORD dwSize = 0;
-        do {
-            dwSize = 0;
-            if (!WinHttpQueryDataAvailable(hRequest, &dwSize)) {
-                break;
-            }
-            if (dwSize == 0) break;
-
-            char* outBuffer = new char[dwSize + 1];
-            ZeroMemory(outBuffer, dwSize + 1);
-
-            DWORD dwDownloaded = 0;
-            if (WinHttpReadData(hRequest, (LPVOID)outBuffer, dwSize, &dwDownloaded)) {
-                responseString.append(outBuffer, dwDownloaded);
-            }
-            delete[] outBuffer;
-        } while (dwSize > 0);
-    }
-
-    WinHttpCloseHandle(hRequest);
-    WinHttpCloseHandle(hConnect);
-    WinHttpCloseHandle(hSession);
-
-    return responseString;
+	if (token.rfind("oauth:", 0) == 0)
+		return token.substr(6);
+	return token;
 }
 
-bool TwitchChecker::GetPlaybackAccessToken(const std::string& channel, PlaybackAccessToken& outToken)
+// Twitch logins are [A-Za-z0-9_]. Rejecting anything else keeps a hand-edited
+// profile name or an odd stream key from breaking out of the usher URL.
+bool IsValidChannelLogin(const std::string &login)
 {
-    // Build GQL Query
-    json reqJson;
-    reqJson["operationName"] = "PlaybackAccessToken";
-    reqJson["extensions"]["persistedQuery"]["version"] = 1;
-    reqJson["extensions"]["persistedQuery"]["sha256Hash"] = "0828119ded1c13477966434e15800ff57ddacf13ba1911c129dc2200705b0712"; // Standard hash for live PlaybackAccessToken
-    
-    json vars;
-    vars["isLive"] = true;
-    vars["login"] = channel;
-    vars["isVod"] = false;
-    vars["vodID"] = "";
-    vars["playerType"] = "embed";
-    reqJson["variables"] = vars;
-
-    std::string postData = reqJson.dump();
-
-    std::wstring host = L"gql.twitch.tv";
-    std::wstring path = L"/gql";
-    
-    // Client-ID from Streamlink/Twitch standard embed
-    std::wstring headers = L"Client-Id: kimne78kx3ncx6brgo4mv6wki5h1ko\r\nContent-Type: application/json\r\n";
-
-    std::string resp = PerformHttpRequest(host, path, true, postData, headers);
-    if (resp.empty()) {
-        blog(LOG_ERROR, "[Transcode-POC] GQL Request failed or empty.");
-        return false;
-    }
-
-    try {
-        auto parsed = json::parse(resp);
-        if (parsed.contains("data") && parsed["data"].contains("streamPlaybackAccessToken")) {
-            auto tokenData = parsed["data"]["streamPlaybackAccessToken"];
-            if (tokenData.is_null()) {
-                blog(LOG_ERROR, "[Transcode-POC] Channel might be offline (token is null).");
-                return false;
-            }
-            outToken.signature = tokenData["signature"].get<std::string>();
-            outToken.value = tokenData["value"].get<std::string>();
-            return true;
-        }
-    } catch (const std::exception& e) {
-        blog(LOG_ERROR, "[Transcode-POC] Failed to parse GQL JSON: %s", e.what());
-    }
-
-    return false;
+	if (login.empty() || login.size() > 32)
+		return false;
+	for (unsigned char c : login) {
+		bool ok = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_';
+		if (!ok)
+			return false;
+	}
+	return true;
 }
 
-bool TwitchChecker::GetChannelLoginFromId(const std::string& numericUserId, std::string& outLogin)
+std::string HttpFailureDetail(const HttpResponse &res, const char *what)
 {
-    json reqJson;
-    reqJson["query"] = "query($id: ID!) { user(id: $id) { login } }";
-    reqJson["variables"]["id"] = numericUserId;
-
-    std::string postData = reqJson.dump();
-
-    std::wstring host = L"gql.twitch.tv";
-    std::wstring path = L"/gql";
-    std::wstring headers = L"Client-Id: kimne78kx3ncx6brgo4mv6wki5h1ko\r\nContent-Type: application/json\r\n";
-
-    std::string resp = PerformHttpRequest(host, path, true, postData, headers);
-    if (resp.empty()) {
-        blog(LOG_ERROR, "[Transcode-POC] GQL GetChannelLoginFromId failed or empty.");
-        return false;
-    }
-
-    try {
-        auto parsed = json::parse(resp);
-        if (parsed.contains("data") && parsed["data"].contains("user") && !parsed["data"]["user"].is_null()) {
-            if (parsed["data"]["user"].contains("login")) {
-                outLogin = parsed["data"]["user"]["login"].get<std::string>();
-                return true;
-            }
-        }
-    } catch (const std::exception& e) {
-        blog(LOG_ERROR, "[Transcode-POC] Failed to parse GQL JSON for user ID: %s", e.what());
-    }
-
-    return false;
+	if (!res.transportOk)
+		return std::string(what) + ": " + res.error;
+	return std::string(what) + ": HTTP " + std::to_string(res.status);
 }
 
-bool TwitchChecker::DownloadMasterPlaylist(const std::string& channel, const PlaybackAccessToken& token, std::string& outM3u8)
+} // namespace
+
+bool TwitchChecker::GetPlaybackAccessToken(const std::string &channel, PlaybackAccessToken &outToken, bool &outOffline,
+					   std::string &outError)
 {
-    // Build Usher URL path
-    // Format: /api/channel/hls/{channel}.m3u8?sig={sig}&token={token}&allow_source=true&fast_bread=true
-    
-    // Quick url-encoding for the token string
-    auto urlEncode = [](const std::string& value) {
-        std::string escaped;
-        escaped.reserve(value.length());
-        for (char c : value) {
-            if (isalnum((unsigned char)c) || c == '-' || c == '_' || c == '.' || c == '~') {
-                escaped += c;
-            } else {
-                char buf[5];
-                snprintf(buf, sizeof(buf), "%%%02X", (unsigned char)c);
-                escaped += buf;
-            }
-        }
-        return escaped;
-    };
+	outOffline = false;
 
-    std::string pathStr = "/api/channel/hls/" + channel + ".m3u8"
-                        + "?sig=" + token.signature
-                        + "&token=" + urlEncode(token.value)
-                        + "&allow_source=true&fast_bread=true";
+	json reqJson;
+	reqJson["operationName"] = "PlaybackAccessToken";
+	reqJson["extensions"]["persistedQuery"]["version"] = 1;
+	reqJson["extensions"]["persistedQuery"]["sha256Hash"] = kPlaybackTokenHash;
 
-    std::wstring host = L"usher.ttvnw.net";
-    std::wstring path(pathStr.begin(), pathStr.end());
-    
-    std::wstring headers = L"Referer: https://player.twitch.tv\r\nOrigin: https://player.twitch.tv\r\n";
+	json vars;
+	vars["isLive"] = true;
+	vars["login"] = channel;
+	vars["isVod"] = false;
+	vars["vodID"] = "";
+	vars["playerType"] = "embed";
+	reqJson["variables"] = vars;
 
-    outM3u8 = PerformHttpRequest(host, path, false, "", headers);
-    
-    if (outM3u8.empty()) {
-        blog(LOG_ERROR, "[Transcode-POC] Usher returned empty response.");
-        return false;
-    }
-    
-    return true;
+	HttpResponse res = Request(L"gql.twitch.tv", L"/gql", true, reqJson.dump(),
+				   {{"Client-Id", kWebClientId}, {"Content-Type", "application/json"}});
+
+	if (!res.ok()) {
+		outError = HttpFailureDetail(res, "GQL playback token");
+		return false;
+	}
+
+	try {
+		auto parsed = json::parse(res.body);
+		if (!parsed.contains("data") || !parsed["data"].contains("streamPlaybackAccessToken")) {
+			outError = "GQL response missing streamPlaybackAccessToken";
+			return false;
+		}
+
+		auto tokenData = parsed["data"]["streamPlaybackAccessToken"];
+		if (tokenData.is_null()) {
+			// Twitch nulls the token for a channel that is not live.
+			outOffline = true;
+			outError = "channel is not live";
+			return false;
+		}
+
+		outToken.signature = tokenData.value("signature", "");
+		outToken.value = tokenData.value("value", "");
+		if (outToken.signature.empty() || outToken.value.empty()) {
+			outError = "GQL returned an empty playback token";
+			return false;
+		}
+		return true;
+	} catch (const std::exception &e) {
+		outError = std::string("GQL parse error: ") + e.what();
+		return false;
+	}
 }
 
-TranscodeResult TwitchChecker::CheckChannelLive(const std::string& channelLogin)
+bool TwitchChecker::GetChannelLoginFromId(const std::string &numericUserId, std::string &outLogin)
 {
-    PlaybackAccessToken token;
-    if (!GetPlaybackAccessToken(channelLogin, token)) {
-        return TranscodeResult::FAILED;
-    }
+	json reqJson;
+	reqJson["query"] = "query($id: ID!) { user(id: $id) { login } }";
+	reqJson["variables"]["id"] = numericUserId;
 
-    std::string m3u8_text;
-    if (!DownloadMasterPlaylist(channelLogin, token, m3u8_text)) {
-        return TranscodeResult::FAILED;
-    }
+	HttpResponse res = Request(L"gql.twitch.tv", L"/gql", true, reqJson.dump(),
+				   {{"Client-Id", kWebClientId}, {"Content-Type", "application/json"}});
 
-    auto variants = ParseHlsVariants(m3u8_text);
-    blog(LOG_INFO, "[Transcode-POC] Found %zu video variants.", variants.size());
-    for (const auto& v : variants) {
-        blog(LOG_INFO, "[Transcode-POC] Variant: %s", v.c_str());
-    }
+	if (!res.ok()) {
+		obs_log(LOG_WARNING, "Could not resolve user id %s (%s)", numericUserId.c_str(),
+			HttpFailureDetail(res, "GQL user lookup").c_str());
+		return false;
+	}
 
-    if (variants.size() >= 2) {
-        return TranscodeResult::OK;
-    } else if (variants.size() == 1) {
-        return TranscodeResult::NO_TRANSCODE;
-    }
+	try {
+		auto parsed = json::parse(res.body);
+		if (parsed.contains("data") && parsed["data"].contains("user") && !parsed["data"]["user"].is_null()) {
+			std::string login = parsed["data"]["user"].value("login", "");
+			if (!login.empty()) {
+				outLogin = login;
+				return true;
+			}
+		}
+	} catch (const std::exception &e) {
+		obs_log(LOG_WARNING, "Failed to parse GQL user lookup: %s", e.what());
+	}
 
-    return TranscodeResult::FAILED;
+	return false;
 }
 
-bool TwitchChecker::SendChatMessage(const std::string& broadcasterId, const std::string& senderId, const std::string& oauthToken, const std::string& message)
+bool TwitchChecker::DownloadMasterPlaylist(const std::string &channel, const PlaybackAccessToken &token,
+					   std::string &outM3u8, bool &outOffline, std::string &outError)
 {
-    if (oauthToken.empty() || broadcasterId.empty() || message.empty() || senderId.empty()) {
-        blog(LOG_WARNING, "[Transcode-POC] SendChatMessage: missing token, broadcaster ID, sender ID, or message.");
-        return false;
-    }
+	outOffline = false;
 
-    // Strip "oauth:" prefix if present
-    std::string token = oauthToken;
-    if (token.rfind("oauth:", 0) == 0) {
-        token = token.substr(6);
-    }
+	// Both the signature and the token are attacker-influenced strings coming
+	// back from the API, so percent-encode them instead of splicing them in.
+	std::string pathStr = "/api/channel/hls/" + channel + ".m3u8" + "?sig=" + UrlEncode(token.signature) +
+			      "&token=" + UrlEncode(token.value) + "&allow_source=true&fast_bread=true";
 
-    // Build JSON body
-    json body;
-    body["broadcaster_id"] = broadcasterId;
-    body["sender_id"] = senderId; // Use the actual token holder's ID
-    body["message"] = message;
-    std::string postData = body.dump();
+	HttpResponse res = Request(L"usher.ttvnw.net", Widen(pathStr), false, "",
+				   {{"Referer", "https://player.twitch.tv"}, {"Origin", "https://player.twitch.tv"}});
 
-    // Build auth headers
-    std::wstring headers = L"Authorization: Bearer ";
-    // Convert token to wide string
-    std::wstring wtoken(token.begin(), token.end());
-    headers += wtoken;
-    headers += L"\r\nClient-Id: gp762nuuoqcoxypju8c569th9wz7q5\r\nContent-Type: application/json\r\n";
+	if (!res.transportOk) {
+		outError = "usher request failed: " + res.error;
+		return false;
+	}
 
-    std::string resp = PerformHttpRequest(L"api.twitch.tv", L"/helix/chat/messages", true, postData, headers);
+	// usher answers 404 with a JSON error array for an offline or unknown
+	// channel. Reading the status is what keeps this from being reported as
+	// "stream truly offline" after every restart.
+	if (res.status == 404) {
+		outOffline = true;
+		outError = "usher: channel not found (404)";
+		return false;
+	}
 
-    if (resp.empty()) {
-        blog(LOG_ERROR, "[Transcode-POC] SendChatMessage: Empty response from Helix API.");
-        return false;
-    }
+	if (!res.ok()) {
+		outError = "usher: HTTP " + std::to_string(res.status);
+		return false;
+	}
 
-    blog(LOG_INFO, "[Transcode-POC] SendChatMessage response: %s", resp.c_str());
+	if (!LooksLikePlaylist(res.body)) {
+		outError = "usher returned a non-playlist body";
+		return false;
+	}
 
-    try {
-        auto parsed = json::parse(resp);
-        if (parsed.contains("data")) {
-            blog(LOG_INFO, "[Transcode-POC] Chat message sent successfully.");
-            return true;
-        }
-        if (parsed.contains("error")) {
-            blog(LOG_ERROR, "[Transcode-POC] Helix error: %s", parsed["message"].get<std::string>().c_str());
-        }
-    } catch (...) {
-        blog(LOG_ERROR, "[Transcode-POC] Failed to parse Helix chat response.");
-    }
-
-    return false;
+	outM3u8 = std::move(res.body);
+	return true;
 }
 
-bool TwitchChecker::ValidateToken(const std::string& oauthToken, std::vector<std::string>& outScopes, long& outExpiresIn, std::string& outUserId, std::string& outLogin, std::string& outError)
+TranscodeResult TwitchChecker::CheckChannelLive(const std::string &channelLogin)
 {
-    if (oauthToken.empty()) {
-        outError = "Empty token";
-        return false;
-    }
+	TranscodeResult result;
 
-    std::string token = oauthToken;
-    if (token.rfind("oauth:", 0) == 0) {
-        token = token.substr(6);
-    }
+	if (!IsValidChannelLogin(channelLogin)) {
+		result.status = TranscodeStatus::Error;
+		result.detail = "invalid channel login";
+		return result;
+	}
 
-    std::wstring headers = L"Authorization: Bearer ";
-    std::wstring wtoken(token.begin(), token.end());
-    headers += wtoken;
-    headers += L"\r\n";
+	PlaybackAccessToken token;
+	bool offline = false;
+	std::string error;
 
-    std::string resp = PerformHttpRequest(L"id.twitch.tv", L"/oauth2/validate", false, "", headers);
+	if (!GetPlaybackAccessToken(channelLogin, token, offline, error)) {
+		result.status = offline ? TranscodeStatus::Offline : TranscodeStatus::Error;
+		result.detail = error;
+		return result;
+	}
 
-    if (resp.empty()) {
-        outError = "No response from Twitch";
-        return false;
-    }
+	std::string m3u8;
+	if (!DownloadMasterPlaylist(channelLogin, token, m3u8, offline, error)) {
+		result.status = offline ? TranscodeStatus::Offline : TranscodeStatus::Error;
+		result.detail = error;
+		return result;
+	}
 
-    try {
-        auto parsed = json::parse(resp);
-        if (parsed.contains("status")) {
-            // Error response (e.g. 401)
-            if (parsed.contains("message")) outError = parsed["message"].get<std::string>();
-            else outError = "Invalid token";
-            return false;
-        }
+	auto variants = ParseHlsVariants(m3u8);
+	int videoCount = CountVideoVariants(variants);
+	result.videoVariants = videoCount;
 
-        if (parsed.contains("scopes")) {
-            for (auto& s : parsed["scopes"]) {
-                outScopes.push_back(s.get<std::string>());
-            }
-        }
-        if (parsed.contains("expires_in")) {
-            outExpiresIn = parsed["expires_in"].get<long>();
-        }
-        if (parsed.contains("user_id")) {
-            outUserId = parsed["user_id"].get<std::string>();
-        }
-        if (parsed.contains("login")) {
-            outLogin = parsed["login"].get<std::string>();
-        }
+	obs_log(LOG_INFO, "Playlist for %s: %d video rendition(s), %d total", channelLogin.c_str(), videoCount,
+		static_cast<int>(variants.size()));
+	for (const auto &v : variants) {
+		obs_log(LOG_DEBUG, "  rendition group=%s %dx%d audioOnly=%d", v.groupId.c_str(), v.width, v.height,
+			v.isAudioOnly() ? 1 : 0);
+	}
 
-        return true;
-    } catch (...) {
-        outError = "Failed to parse validation response";
-    }
+	if (videoCount >= 2) {
+		result.status = TranscodeStatus::Ok;
+	} else if (videoCount == 1) {
+		result.status = TranscodeStatus::NoTranscode;
+	} else {
+		// A playlist with no video rendition means Twitch has accepted the
+		// ingest but has not published the manifest yet. That is transient,
+		// not "offline", so the caller keeps polling.
+		result.status = TranscodeStatus::Error;
+		result.detail = "playlist has no video rendition yet";
+	}
 
-    return false;
+	return result;
 }
+
+ChatSendResult TwitchChecker::SendChatMessage(const std::string &broadcasterId, const std::string &senderId,
+					      const std::string &oauthToken, const std::string &message)
+{
+	ChatSendResult out;
+
+	if (oauthToken.empty() || broadcasterId.empty() || senderId.empty() || message.empty()) {
+		out.error = "missing token, broadcaster id, sender id or message";
+		return out;
+	}
+
+	// Twitch's limit is 500 CHARACTERS, not bytes, so count code points: a
+	// byte-based cut would halve an accented or emoji-heavy message for no
+	// reason. Cutting mid-sequence would also leave invalid UTF-8, and
+	// nlohmann::json::dump() throws on that - aborting the whole check, not
+	// just the message.
+	std::string text = message;
+	{
+		size_t chars = 0;
+		size_t i = 0;
+		while (i < text.size() && chars < kMaxChatMessageLength) {
+			// Continuation bytes (10xxxxxx) never start a character.
+			if ((static_cast<unsigned char>(text[i]) & 0xC0) != 0x80)
+				++chars;
+			++i;
+			// Absorb the continuation bytes belonging to this character.
+			while (i < text.size() && (static_cast<unsigned char>(text[i]) & 0xC0) == 0x80)
+				++i;
+		}
+		if (i < text.size()) {
+			obs_log(LOG_WARNING, "Chat message truncated to %zu characters", chars);
+			text.resize(i);
+		}
+	}
+
+	std::string payload;
+	try {
+		json body;
+		body["broadcaster_id"] = broadcasterId;
+		body["sender_id"] = senderId;
+		body["message"] = text;
+		payload = body.dump();
+	} catch (const std::exception &e) {
+		// A hand-edited config can hold bytes that are not valid UTF-8.
+		out.error = std::string("could not encode the message: ") + e.what();
+		return out;
+	}
+
+	HttpResponse res = Request(L"api.twitch.tv", L"/helix/chat/messages", true, payload,
+				   {{"Authorization", "Bearer " + StripOAuthPrefix(oauthToken)},
+				    {"Client-Id", kHelixClientId},
+				    {"Content-Type", "application/json"}});
+
+	if (!res.transportOk) {
+		out.error = "chat request failed: " + res.error;
+		return out;
+	}
+
+	// Helix answers 200 with is_sent=false and a drop_reason when the message
+	// is rejected by channel settings, so a 2xx alone is not success.
+	try {
+		auto parsed = json::parse(res.body);
+
+		if (!res.ok()) {
+			std::string msg = parsed.value("message", "");
+			out.error = "Helix HTTP " + std::to_string(res.status) + (msg.empty() ? "" : ": " + msg);
+			return out;
+		}
+
+		if (parsed.contains("data") && parsed["data"].is_array() && !parsed["data"].empty()) {
+			const auto &entry = parsed["data"][0];
+			if (entry.value("is_sent", false)) {
+				out.sent = true;
+				return out;
+			}
+			std::string reason;
+			if (entry.contains("drop_reason") && !entry["drop_reason"].is_null())
+				reason = entry["drop_reason"].value("message", entry["drop_reason"].value("code", ""));
+			out.error = "message dropped by Twitch" + (reason.empty() ? "" : ": " + reason);
+			return out;
+		}
+
+		out.error = "unexpected Helix response";
+	} catch (const std::exception &e) {
+		// Keep the status code: an error page from a proxy is not JSON, and
+		// "failed to parse" alone would hide a 401 or a 429.
+		out.error = "Helix HTTP " + std::to_string(res.status) + " with an unreadable body (" + e.what() + ")";
+	}
+
+	return out;
+}
+
+TokenInfo TwitchChecker::ValidateToken(const std::string &oauthToken)
+{
+	TokenInfo info;
+
+	if (oauthToken.empty()) {
+		info.error = "Empty token";
+		return info;
+	}
+
+	HttpResponse res = Request(L"id.twitch.tv", L"/oauth2/validate", false, "",
+				   {{"Authorization", "Bearer " + StripOAuthPrefix(oauthToken)}});
+
+	if (!res.transportOk) {
+		info.error = "No response from Twitch (" + res.error + ")";
+		return info;
+	}
+
+	if (res.status == 401) {
+		info.error = "Invalid or expired token";
+		return info;
+	}
+
+	if (!res.ok()) {
+		info.error = "Twitch returned HTTP " + std::to_string(res.status);
+		return info;
+	}
+
+	try {
+		auto parsed = json::parse(res.body);
+
+		info.userId = parsed.value("user_id", "");
+		info.login = parsed.value("login", "");
+		info.expiresIn = parsed.value("expires_in", 0L);
+
+		if (parsed.contains("scopes") && parsed["scopes"].is_array()) {
+			for (const auto &s : parsed["scopes"]) {
+				if (s.is_string() && s.get<std::string>() == "user:write:chat")
+					info.hasChatScope = true;
+			}
+		}
+
+		if (info.userId.empty()) {
+			info.error = "Token is not tied to a user account";
+			return info;
+		}
+
+		info.valid = true;
+	} catch (const std::exception &e) {
+		info.error = std::string("Failed to parse validation response: ") + e.what();
+	}
+
+	return info;
+}
+
+} // namespace tc
