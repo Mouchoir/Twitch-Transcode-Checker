@@ -95,4 +95,15 @@ if(ENABLE_TESTS)
   )
   set_target_properties(test_hls_parser PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
   add_test(NAME hls_parser COMMAND test_hls_parser "${CMAKE_CURRENT_SOURCE_DIR}/tests/fixtures")
+
+  # Runs the plugin's real Twitch code path outside OBS, against channels that
+  # are live right now. It needs the network, so it is built with the tests but
+  # deliberately not registered with ctest.
+  add_executable(live_probe tests/live_probe.cpp src/twitch_checker.cpp src/http.cpp src/hls_parser.cpp)
+  target_include_directories(
+    live_probe
+    PRIVATE src third_party $<TARGET_PROPERTY:OBS::libobs,INTERFACE_INCLUDE_DIRECTORIES>
+  )
+  target_link_libraries(live_probe PRIVATE winhttp)
+  set_target_properties(live_probe PROPERTIES CXX_STANDARD 20 CXX_STANDARD_REQUIRED ON)
 endif()

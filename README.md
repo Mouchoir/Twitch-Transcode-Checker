@@ -75,6 +75,14 @@ cmake --build build_x64 --config Release
 ctest --test-dir build_x64 -C Release --output-on-failure
 ```
 
+The same build also produces `live_probe.exe`, which runs the plugin's real Twitch code outside OBS. Give it channels that are live right now and compare with the quality menu of the Twitch player:
+
+```bash
+build_x64/Release/live_probe.exe some_big_channel some_small_channel
+```
+
+It is not part of `ctest` because it needs the network, and it is the quickest way to tell whether Twitch changed its private API.
+
 ### Installer
 
 Requires [Inno Setup 6](https://jrsoftware.org/isdl.php). Build the plugin first, then:
@@ -83,7 +91,17 @@ Requires [Inno Setup 6](https://jrsoftware.org/isdl.php). Build the plugin first
 ISCC installer.iss
 ```
 
-The result is written to `installer_output/`.
+The result is written to `installer_output/`. The installer removes the files of any previous version before copying the new ones, and never closes OBS by itself: close OBS first.
+
+### Releasing
+
+```powershell
+.\release.ps1 -Version 2.1.0
+```
+
+This bumps the version, builds, runs the tests, commits, tags `v2.1.0` and pushes. The tag makes CI build the installer and attach it to a GitHub release. The script then installs that same version in the local OBS Studio (Windows asks for admin rights) and checks that the installed DLL is the one it just built, so the published version and the one you stream with stay the same. It refuses to start while OBS is running.
+
+`.\release.ps1 -InstallOnly` builds and installs the current tree without publishing anything.
 
 ## Platform support
 

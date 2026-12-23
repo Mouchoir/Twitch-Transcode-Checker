@@ -38,6 +38,11 @@ DisableDirPage=no
 DirExistsWarning=no
 DisableProgramGroupPage=yes
 UninstallDisplayName={#AppName}
+; Never let Setup close OBS by itself: that would cut a live stream. If the DLL
+; is in use the install fails instead, and the user closes OBS when ready.
+CloseApplications=no
+; A portable OBS in a user-writable folder needs no admin rights: /CURRENTUSER.
+PrivilegesRequiredOverridesAllowed=commandline
 
 [Messages]
 english.SelectDirLabel3=Please specify your OBS Studio installation folder:
@@ -48,6 +53,13 @@ french.SelectDirBrowseLabel=Pour continuer, cliquez sur Suivant. Si vous souhait
 [Languages]
 Name: "english"; MessagesFile: "compiler:Default.isl"
 Name: "french"; MessagesFile: "compiler:Languages\French.isl"
+
+; Wipe whatever an older version left behind before copying the new files, so a
+; renamed or dropped file never lingers next to the new plugin.
+[InstallDelete]
+Type: files; Name: "{app}\obs-plugins\64bit\{#PluginId}.dll"
+Type: files; Name: "{app}\obs-plugins\64bit\{#PluginId}.pdb"
+Type: filesandordirs; Name: "{app}\data\obs-plugins\{#PluginId}"
 
 [Files]
 Source: "{#BuildDir}\Release\{#AppDllName}"; DestDir: "{app}\obs-plugins\64bit"; Flags: ignoreversion
