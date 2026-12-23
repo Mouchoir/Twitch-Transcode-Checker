@@ -1,0 +1,75 @@
+name: Build
+
+on:
+  push:
+    branches: [main, master]
+    tags: ["v*"]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    name: Build (Windows x64)
+    runs-on: windows-2022
+
+    steps:
+      - name: Check out
+        uses: actions/checkout@v4
+
+      - name: Read plugin metadata
+        id: meta
+        shell: pwsh
+        run: |
+          $spec = Get-Content buildspec.json | ConvertFrom-Json
+          "version=$($spec.version)" >> $env:GITHUB_OUTPUT
+          "name=$($spec.name)" >> $env:GITHUB_OUTPUT
+
+      # The CMake configure step downloads libobs, Qt6 and the prebuilt obs-deps
+      # itself, verifying each archive against the SHA-256 in buildspec.json, and
+      # builds libobs from source into .deps/. Nothing else to install.
+      - name: Cache dependencies
+        uses: actions/cache@v4
+        with:
+          path: .deps
+          key: deps-windows-x64-${{ hashFiles('buildspec.json') }}
+
+      - name: Configure
+        run: cmake --preset windows-x64 -DENABLE_TESTS=ON
+
+      - name: Build
+        run: cmake --build build_x64 --config Release
+
+      - name: Test
+        run: ctest --test-dir build_x64 -C Release --output-on-failure
+
+      - name: Build installer
+        shell: pwsh
+        run: |
+          # Inno Setup ships with the windows-2022 runner image.
+          & "${env:ProgramFiles(x86)}\Inno Setup 6\ISCC.exe" /Q installer.iss
+
+      - name: Upload plugin
+        uses: actions/upload-artifact@v4
+        with:
+          name: ${{ steps.meta.outputs.name }}-${{ steps.meta.outputs.version }}-windows-x64
+          path: |
+            build_x64/Release/${{ steps.meta.outputs.name }}.dll
+            data/locale/*.ini
+
+      - name: Upload installer
+        uses: actions/upload-artifact@v4
+        with:
+          name: TwitchTranscodeChecker_Setup
+          path: installer_output/TwitchTranscodeChecker_Setup.exe
+
+      - name: Publish release
+        if: startsWith(github.ref, 'refs/tags/v')
+        uses: softprops/action-gh-release@v2
+        with:
+          files: |
+            build_x64/Release/${{ steps.meta.outputs.name }}.dll
+            installer_output/TwitchTranscodeChecker_Setup.exe
+          generate_release_notes: true

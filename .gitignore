@@ -1,9 +1,11 @@
 # CMake
 build/
+build_*/
 CMakeCache.txt
 CMakeFiles/
 CMakeScripts/
 CMakeLists.txt.user
+CMakeUserPresets.json
 
 # OBS Template specific
 .deps/
@@ -24,6 +26,12 @@ CMakeLists.txt.user
 Out/
 out/
 bin/
+
+# Release artifacts
+installer_output/
+TwitchTranscodeChecker_V*/
+TwitchTranscodeChecker_*.zip
+*.zip
 
 # Temporary files
 *.tmp
