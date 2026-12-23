@@ -55,6 +55,10 @@ constexpr auto kPostStopSettle = 2s;
 // Delay before the first probe after our own restart. The real wait is governed
 // by the much longer restart window; this just avoids a pointless first miss.
 constexpr auto kPostRestartDelay = 10s;
+// OBS never retries a failed initial connect, so after our own stop the plugin
+// has to: the ingest can refuse a reconnect that comes this soon.
+constexpr int kRestartConnectTries = 3;
+constexpr auto kRestartConnectRetryDelay = 5s;
 
 // ---------------------------------------------------------------------------
 // Worker
@@ -94,6 +98,9 @@ std::atomic<int> g_restartCount{0};
 // frontend events gives the real phase.
 enum class Phase { Idle, Starting, Active, Stopping };
 std::atomic<Phase> g_phase{Phase::Idle};
+// Counts STREAMING_STARTING events. A refused connect goes Idle -> Starting ->
+// Idle faster than any poll of g_phase, so the worker watches this instead.
+std::atomic<uint32_t> g_startSeq{0};
 
 // Set when the plugin itself asked the output to stop. The next
 // STREAMING_STOPPING/STOPPED consumes it exactly once, so our own stop is never
@@ -158,12 +165,12 @@ bool WaitForStreamStopped(uint64_t gen, std::chrono::seconds timeout)
 	return true;
 }
 
-// Waits until OBS acknowledges a start request by leaving Phase::Idle. Returns
+// Waits until OBS acknowledges a start request with STREAMING_STARTING. Returns
 // false when cancelled or when nothing happened before the deadline.
-bool WaitForStreamStarting(uint64_t gen, std::chrono::seconds timeout)
+bool WaitForStreamStarting(uint64_t gen, uint32_t seqBefore, std::chrono::seconds timeout)
 {
 	const auto deadline = std::chrono::steady_clock::now() + timeout;
-	while (g_phase.load() == Phase::Idle) {
+	while (g_startSeq.load() == seqBefore) {
 		if (Cancelled(gen))
 			return false;
 		if (std::chrono::steady_clock::now() >= deadline)
@@ -408,28 +415,63 @@ void RunCheck(const Job &job, uint64_t gen)
 		return;
 	}
 
-	obs_log(LOG_INFO, "Starting the stream again");
 	g_expectRestart = true;
-	obs_frontend_streaming_start();
+	for (int tryNum = 1;; ++tryNum) {
+		obs_log(LOG_INFO, "Starting the stream again (try %d/%d)", tryNum, kRestartConnectTries);
+		const uint32_t seqBefore = g_startSeq.load();
+		obs_frontend_streaming_start();
 
-	// obs_frontend_streaming_start() is queued and fire-and-forget: OBS drops it
-	// silently when the Settings window or the auto-config wizard is open, and a
-	// start failure produces no frontend event either. Confirm it took.
-	if (!WaitForStreamStarting(gen, std::chrono::seconds(tc::config::kStartConfirmSec))) {
-		if (Cancelled(gen))
+		// obs_frontend_streaming_start() is queued and fire-and-forget: OBS drops
+		// it silently when the Settings window or the auto-config wizard is open.
+		// Confirm it took.
+		if (!WaitForStreamStarting(gen, seqBefore, std::chrono::seconds(tc::config::kStartConfirmSec))) {
+			if (Cancelled(gen))
+				return;
+
+			// Nothing is coming: stop pretending a post-restart check is pending,
+			// or the next unrelated session would be checked with the wrong window.
+			g_expectRestart = false;
+			g_restartCount = current;
+			obs_log(LOG_ERROR,
+				"OBS did not act on the restart request (the Settings window or auto-config wizard "
+				"may be open). The stream is down; please start streaming again manually.");
+			status.state = tc::State::Error;
+			status.detail = "OBS refused the restart, start manually";
+			tc::StatusSet(status);
+			return;
+		}
+
+		// Wait for the connect to be decided. Success fires STREAMING_STARTED,
+		// which takes over from here; a failure only fires STREAMING_STOPPED.
+		while (g_phase.load() == Phase::Starting) {
+			if (!Nap(gen, 100ms))
+				return;
+		}
+		if (Cancelled(gen) || g_phase.load() != Phase::Idle)
 			return;
 
-		// Nothing is coming: stop pretending a post-restart check is pending,
-		// or the next unrelated session would be checked with the wrong window.
-		g_expectRestart = false;
-		g_restartCount = current;
-		obs_log(LOG_ERROR,
-			"OBS did not act on the restart request (the Settings window or auto-config wizard may be "
-			"open). The stream is down; please start streaming again manually.");
-		status.state = tc::State::Error;
-		status.detail = "OBS refused the restart, start manually";
-		tc::StatusSet(status);
+		if (tryNum >= kRestartConnectTries)
+			break;
+
+		obs_log(LOG_WARNING, "Could not reconnect after the restart, trying again in %llds",
+			static_cast<long long>(std::chrono::seconds(kRestartConnectRetryDelay).count()));
+		if (!Nap(gen, kRestartConnectRetryDelay))
+			return;
+		if (g_phase.load() != Phase::Idle) {
+			obs_log(LOG_INFO, "A stream session is already starting or running, not issuing a second start");
+			return;
+		}
 	}
+
+	// Same clean-up as above: the next manual start must be a fresh session.
+	g_expectRestart = false;
+	g_restartCount = current;
+	obs_log(LOG_ERROR,
+		"Could not reconnect after %d tries. The stream is down; please start streaming again manually.",
+		kRestartConnectTries);
+	status.state = tc::State::Error;
+	status.detail = "could not reconnect after the restart, start manually";
+	tc::StatusSet(status);
 }
 
 void WorkerLoop()
@@ -597,6 +639,7 @@ void OnFrontendEvent(enum obs_frontend_event event, void *)
 	switch (event) {
 	case OBS_FRONTEND_EVENT_STREAMING_STARTING:
 		g_phase = Phase::Starting;
+		g_startSeq.fetch_add(1);
 		break;
 	case OBS_FRONTEND_EVENT_STREAMING_STARTED:
 		g_phase = Phase::Active;
