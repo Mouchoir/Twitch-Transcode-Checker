@@ -60,7 +60,6 @@ if (-not $InstallOnly) {
     $iss = [IO.File]::ReadAllText("$PSScriptRoot\installer.iss")
     $iss = [regex]::Replace($iss, '(#define AppVersion ")[^"]+', "`${1}$Version")
     [IO.File]::WriteAllText("$PSScriptRoot\installer.iss", $iss, $utf8)
-    if (-not (git status --porcelain buildspec.json installer.iss)) { throw "The version is already $Version" }
 }
 
 # ---- Build, test, package ----
@@ -74,7 +73,10 @@ $dll = Join-Path $PSScriptRoot 'build_x64\Release\obs-transcode-checker.dll'
 
 # ---- Publish ----
 if (-not $InstallOnly) {
-    Invoke-Tool git commit -m "release: v$Version" -- buildspec.json installer.iss
+    # Nothing to commit when the files already carry this version.
+    if (git status --porcelain buildspec.json installer.iss) {
+        Invoke-Tool git commit -m "release: v$Version" -- buildspec.json installer.iss
+    }
     Invoke-Tool git tag "v$Version"
     Invoke-Tool git push origin HEAD "v$Version"
 }
